@@ -10,6 +10,8 @@ A simple Windows app to show and control your Android phone on your computer, us
 2. Download [scrcpy-gui.exe](https://github.com/rasuyas/scrcpy-gui/releases/latest) and put it in the scrcpy folder.
 3. Open it, connect your phone and press **Start mirroring**.
 
+The app looks for a new version on GitHub when it opens. Press **Update** at the bottom left to install it.
+
 ## Settings
 
 ![Picture page](screenshots/picture.png)

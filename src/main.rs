@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod options;
+mod update;
 
 use eframe::egui::{self, Align, Color32, ComboBox, FontFamily, FontId, Layout, RichText, TextEdit, TextStyle, Ui, vec2};
 use options::{Kind, Opt, QUALITY, START, Section, TABS, Values};
@@ -38,7 +39,21 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 760.0]).with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native(APP_ID, options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    let result = eframe::run_native(
+        APP_ID,
+        options,
+        Box::new(|cc| {
+            let mut app = App::new(cc);
+            app.check_for_update(&cc.egui_ctx);
+            Ok(Box::new(app))
+        }),
+    );
+    // Not at the start, when the old version may still be closing.
+    update::clean_up();
+    // The new version needs the lock.
+    drop(lock);
+    update::restart();
+    result
 }
 
 /// Fails with `WouldBlock` while another window has the lock. Windows releases it when the program ends.
@@ -235,11 +250,15 @@ fn in_background<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> 
     rx
 }
 
+fn windows_dir() -> PathBuf {
+    std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()).into()
+}
+
 /// Windows' own fonts, with a semibold weight for titles and symbols for the icons. Falls back to the built-in font.
 fn fonts() -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let fallback = fonts.families[&FontFamily::Proportional].clone();
-    let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into())).join("Fonts");
+    let dir = windows_dir().join("Fonts");
     for file in ["segoeui.ttf", "seguisb.ttf", "seguisym.ttf"] {
         if let Ok(bytes) = fs::read(dir.join(file)) {
             fonts.font_data.insert(file.into(), Arc::new(egui::FontData::from_owned(bytes)));
@@ -345,6 +364,14 @@ struct Listing {
     filter: String,
 }
 
+enum Update {
+    NotChecked,
+    Checking(Receiver<Result<Option<String>, String>>),
+    /// The newer version, if there is one.
+    Checked(Result<Option<String>, String>),
+    Installing(String, Receiver<Result<(), String>>),
+}
+
 struct App {
     scrcpy: PathBuf,
     values: Values,
@@ -365,6 +392,7 @@ struct App {
     show_command: bool,
     confirm_reset: bool,
     confirm_replace: bool,
+    update: Update,
 }
 
 impl App {
@@ -409,11 +437,65 @@ impl App {
             show_command: false,
             confirm_reset: false,
             confirm_replace: false,
+            update: Update::NotChecked,
         }
     }
 
     fn set(&mut self, flag: &str, value: &str) {
         self.values.insert(flag.into(), value.into());
+    }
+
+    fn check_for_update(&mut self, ctx: &egui::Context) {
+        self.update = Update::Checking(in_background(ctx, update::check));
+    }
+
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        match &self.update {
+            Update::Checking(rx) => {
+                if let Ok(result) = rx.try_recv() {
+                    self.update = Update::Checked(result);
+                }
+            }
+            Update::Installing(version, rx) => match rx.try_recv() {
+                // `main` starts the new version when this window is closed.
+                Ok(Ok(())) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(Err(e)) => {
+                    self.problem = Some(("The update could not be installed. You are still using the version you had.".into(), e));
+                    self.update = Update::Checked(Ok(Some(version.clone())));
+                }
+                Err(_) => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// The version and the update button, from the bottom of the page list upwards.
+    fn update_card(&mut self, ui: &mut Ui) {
+        self.poll_update(ui.ctx());
+        ui.add_space(4.0);
+        // One line, because there is no room for more in the smallest window.
+        match &self.update {
+            Update::Checked(Ok(None)) => ui.small(format!("Version {} (latest)", update::VERSION)),
+            Update::Checked(Err(e)) => ui.small(format!("Version {} (offline?)", update::VERSION)).on_hover_text(format!("Could not check for updates: {e}")),
+            _ => ui.small(format!("Version {}", update::VERSION)),
+        };
+        let ctx = ui.ctx().clone();
+        match &self.update {
+            Update::Checked(Ok(Some(version))) => {
+                let button = egui::Button::new(RichText::new(format!("Update to {version}")).color(Color32::WHITE)).fill(BLUE);
+                if ui.add(button).on_hover_text("Downloads the new version from GitHub and restarts this app. Your settings are kept.").clicked() {
+                    let version = version.clone();
+                    self.update = Update::Installing(version.clone(), in_background(&ctx, move || update::install(&version)));
+                }
+            }
+            Update::Installing(..) => _ = ui.add_enabled(false, egui::Button::new("Updating…")),
+            Update::Checking(_) => _ = ui.add_enabled(false, egui::Button::new("Checking…")),
+            Update::NotChecked | Update::Checked(_) => {
+                if ui.button("Check for updates").clicked() {
+                    self.check_for_update(&ctx);
+                }
+            }
+        }
     }
 
     fn record_file(&self, args: &[String]) -> Option<PathBuf> {
@@ -930,6 +1012,7 @@ impl eframe::App for App {
                     }
                 }
             });
+            ui.with_layout(Layout::bottom_up(Align::Min).with_cross_justify(true), |ui| self.update_card(ui));
         });
         let frame = egui::Frame::side_top_panel(ui.style()).inner_margin(egui::Margin::symmetric(20, 2));
         egui::Panel::bottom("start").frame(frame).show(ui, |ui| self.footer(ui, &args));
