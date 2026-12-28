@@ -1,12 +1,15 @@
 [package]
 name = "scrcpy-gui"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence"] }
 rfd = { version = "0.18.0", default-features = false }
+
+[build-dependencies]
+winresource = "0.1.34"
 
 [profile.release]
 strip = true

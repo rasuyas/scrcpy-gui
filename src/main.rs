@@ -24,8 +24,11 @@ const APP_ID: &str = "scrcpy-gui";
 const STORAGE_KEY: &str = "options";
 const NICKNAMES_KEY: &str = "nicknames";
 const DETECT_EVERY: Duration = Duration::from_secs(3);
+/// How long scrcpy usually needs at most until the phone's window appears.
+const STARTING: Duration = Duration::from_secs(8);
 const GREEN: Color32 = Color32::from_rgb(0x1f, 0x7a, 0x3d);
 const BLUE: Color32 = Color32::from_rgb(0x00, 0x67, 0xb8);
+const COPIED: Duration = Duration::from_secs(2);
 const CONTROL_WIDTH: f32 = 250.0;
 
 fn main() -> eframe::Result {
@@ -36,7 +39,10 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 760.0]).with_min_inner_size([760.0, 480.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([960.0, 760.0])
+            .with_min_inner_size([760.0, 480.0])
+            .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../icon/icon.png")).expect("a valid icon")),
         ..Default::default()
     };
     let result = eframe::run_native(
@@ -120,22 +126,42 @@ struct Finished {
     log: String,
 }
 
-/// Runs scrcpy without a console until it ends.
-fn run(scrcpy: &Path, args: &[String]) -> Finished {
+/// A new log file for `run`. Not a pipe, which can stay open in the adb server that scrcpy starts, and breaks if this program is closed first.
+fn log_file() -> PathBuf {
     static COUNT: AtomicU32 = AtomicU32::new(0);
-    // A file, because a pipe can stay open in the adb server that scrcpy starts, and breaks if this program is closed first.
-    let path = std::env::temp_dir().join(format!("scrcpy-gui-{}-{}.log", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)));
+    std::env::temp_dir().join(format!("scrcpy-gui-{}-{}.log", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed)))
+}
+
+/// Runs scrcpy without a console until it ends.
+fn run(scrcpy: &Path, args: &[String], log: &Path) -> Finished {
     let status = || -> io::Result<_> {
-        let log = fs::File::create(&path)?;
+        let log = fs::File::create(log)?;
         command(scrcpy, CREATE_NO_WINDOW).args(args).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).status()
     };
     let status = status();
-    let log = String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned();
-    let _ = fs::remove_file(&path);
+    let text = String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned();
+    let _ = fs::remove_file(log);
     match status {
-        Ok(status) => Finished { code: status.code(), log },
+        Ok(status) => Finished { code: status.code(), log: text },
         Err(e) => Finished { code: None, log: format!("Cannot start {}: {e}", scrcpy.display()) },
     }
+}
+
+/// A scrcpy without a console.
+struct Mirroring {
+    finished: Receiver<Finished>,
+    record_file: Option<PathBuf>,
+    log: PathBuf,
+    since: Instant,
+    /// Whether the phone's picture is probably visible.
+    shown: bool,
+}
+
+/// Opens the folder of a file, with the file selected.
+fn show_in_folder(file: &Path) -> io::Result<()> {
+    // Explorer only understands backslashes, and its own way of quoting.
+    let file = file.display().to_string().replace('/', "\\");
+    Command::new(windows_dir().join("explorer.exe")).raw_arg(format!("/select,\"{file}\"")).spawn().map(drop)
 }
 
 /// What went wrong, in plain language.
@@ -384,8 +410,9 @@ struct App {
     detecting: Option<Receiver<Devices>>,
     detected_at: Option<Instant>,
     devices: Devices,
-    /// With the file that it records to.
-    running: Vec<(Receiver<Finished>, Option<PathBuf>)>,
+    running: Vec<Mirroring>,
+    saved: Option<PathBuf>,
+    copied_at: Option<Instant>,
     problem: Option<(String, String)>,
     listing: Option<Listing>,
     open_advanced: bool,
@@ -431,6 +458,8 @@ impl App {
             detected_at: None,
             devices: Ok(vec![]),
             running: vec![],
+            saved: None,
+            copied_at: None,
             problem: None,
             listing: None,
             open_advanced: false,
@@ -505,7 +534,7 @@ impl App {
     /// Launches, unless that would destroy a recording.
     fn start(&mut self, ctx: &egui::Context, args: &[String]) {
         match self.record_file(args) {
-            Some(file) if in_use(&file) || self.running.iter().any(|(_, f)| f.as_ref() == Some(&file)) => {
+            Some(file) if in_use(&file) || self.running.iter().any(|m| m.record_file.as_ref() == Some(&file)) => {
                 let message = "The recording file is in use. Stop that recording, or choose another file name on the Recording page.";
                 self.problem = Some((message.into(), file.display().to_string()));
             }
@@ -515,16 +544,17 @@ impl App {
     }
 
     fn launch(&mut self, ctx: &egui::Context, args: &[String]) {
-        self.problem = None;
+        (self.problem, self.saved) = (None, None);
         if needs_console(args) {
             if let Err(e) = command(&self.scrcpy, CREATE_NEW_CONSOLE).args(args).spawn() {
                 self.problem = Some(("Mirroring could not start.".into(), e.to_string()));
             }
             return;
         }
-        let file = self.record_file(args);
-        let (scrcpy, args) = (self.scrcpy.clone(), args.to_vec());
-        self.running.push((in_background(ctx, move || run(&scrcpy, &args)), file));
+        let (record_file, log) = (self.record_file(args), log_file());
+        let (scrcpy, args, path) = (self.scrcpy.clone(), args.to_vec(), log.clone());
+        let finished = in_background(ctx, move || run(&scrcpy, &args, &path));
+        self.running.push(Mirroring { finished, record_file, log, since: Instant::now(), shown: false });
     }
 
     fn poll(&mut self, ctx: &egui::Context, args: &[String]) {
@@ -553,9 +583,17 @@ impl App {
             }
         }
 
-        let problem = &mut self.problem;
-        self.running.retain(|(rx, _)| match rx.try_recv() {
+        for mirroring in self.running.iter_mut().filter(|m| !m.shown) {
+            // scrcpy reports the size of its first picture. Without picture or with fewer messages it does not, so do not wait forever.
+            mirroring.shown = mirroring.since.elapsed() > STARTING || fs::read(&mirroring.log).is_ok_and(|log| String::from_utf8_lossy(&log).contains("INFO: Texture"));
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        let (problem, saved) = (&mut self.problem, &mut self.saved);
+        self.running.retain(|mirroring| match mirroring.finished.try_recv() {
             Ok(finished) => {
+                if finished.log.contains("INFO: Recording complete") {
+                    saved.clone_from(&mirroring.record_file);
+                }
                 if finished.code != Some(0) {
                     *problem = Some((explain(&finished).into(), finished.log));
                 }
@@ -581,11 +619,18 @@ impl App {
         !["otg", "kill-adb-on-close"].iter().any(|flag| self.values.contains_key(*flag))
     }
 
+    fn starting(&self) -> bool {
+        self.running.iter().any(|m| !m.shown)
+    }
+
     /// What the user should know before starting, and whether it is worth a warning color.
     fn status(&self) -> (String, bool) {
         let chosen = |flag| self.values.contains_key(flag);
         let ready: Vec<_> = self.devices.iter().flatten().filter(|d| d.state == "device").collect();
         let address = self.values.get("tcpip").is_some_and(|v| !v.trim().is_empty());
+        if self.starting() {
+            return ("Starting… The phone's window opens in a moment.".into(), false);
+        }
         if !self.running.is_empty() {
             return ("Mirroring is on. Close the phone's window to stop.".into(), false);
         }
@@ -635,6 +680,19 @@ impl App {
                 });
             }
         }
+        if let Some(file) = self.saved.clone() {
+            ui.horizontal(|ui| {
+                ui.label(format!("✔ Recording saved: {}", file.file_name().unwrap_or_default().display())).on_hover_text(file.display().to_string());
+                if ui.small_button("Open folder").clicked()
+                    && let Err(e) = show_in_folder(&file)
+                {
+                    self.problem = Some(("The folder could not be opened.".into(), e.to_string()));
+                }
+                if ui.small_button("Dismiss").clicked() {
+                    self.saved = None;
+                }
+            });
+        }
         match &self.check {
             Err(objection) => {
                 ui.colored_label(error, format!("⚠ {}", objection.summary));
@@ -658,8 +716,13 @@ impl App {
             // In PowerShell, a program in the current folder needs its path.
             let mut line = options::command_line(if self.scrcpy.is_absolute() { r".\scrcpy.exe" } else { "scrcpy" }, args);
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                if ui.button("Copy command").clicked() {
+                let copied = self.copied_at.is_some_and(|t| t.elapsed() < COPIED);
+                if copied {
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                }
+                if ui.add(egui::Button::new(if copied { "✔ Copied" } else { "Copy command" }).min_size(vec2(125.0, 0.0))).clicked() {
                     ui.ctx().copy_text(line.clone());
+                    self.copied_at = Some(Instant::now());
                 }
                 // Editing is discarded: the text is rebuilt every frame, but it can be selected.
                 ui.add(TextEdit::multiline(&mut line).code_editor().desired_rows(2).desired_width(ui.available_width()))
@@ -672,7 +735,9 @@ impl App {
             let button = egui::Button::new(RichText::new("Start mirroring").font(FontId::new(16.0, bold())).color(Color32::WHITE))
                 .fill(GREEN)
                 .min_size(vec2(180.0, 44.0));
-            if ui.add_enabled(self.check.is_ok(), button).on_disabled_hover_text("Fix the problem above first").clicked() {
+            // Not while starting, because a double click would open two windows.
+            let why_not = if self.starting() { "Starting…" } else { "Fix the problem above first" };
+            if ui.add_enabled(self.check.is_ok() && !self.starting(), button).on_disabled_hover_text(why_not).clicked() {
                 self.start(ui.ctx(), args);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -903,7 +968,7 @@ impl App {
                     let mut args = options::args(&[START], &self.values);
                     args.push(format!("--{}", opt.flag));
                     let scrcpy = self.scrcpy.clone();
-                    let pending = Some(in_background(ui.ctx(), move || run(&scrcpy, &args)));
+                    let pending = Some(in_background(ui.ctx(), move || run(&scrcpy, &args, &log_file())));
                     self.listing = Some(Listing { opt, pending, log: String::new(), filter: String::new() });
                 }
             }
@@ -1312,6 +1377,40 @@ mod tests {
             app.start(&ctx, &args);
             assert!(app.running.is_empty() && std::mem::take(&mut app.confirm_replace), "file exists");
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mirroring_is_reported() {
+        let dir = folder("feedback");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.scrcpy = "missing/scrcpy.exe".into();
+        let mirror = |app: &mut App| {
+            let (tx, finished) = channel();
+            let (record_file, log) = (Some(dir.join("a.mp4")), dir.join("log"));
+            fs::write(&log, "INFO: Renderer: direct3d11\n").unwrap();
+            app.running.push(Mirroring { finished, record_file, log: log.clone(), since: Instant::now(), shown: false });
+            (tx, log)
+        };
+        let (tx, log) = mirror(&mut app);
+        app.poll(&ctx, &[]);
+        assert!(app.status().0.starts_with("Starting"));
+        fs::write(&log, "INFO: Renderer: direct3d11\nINFO: Texture: 896x1920\n").unwrap();
+        app.poll(&ctx, &[]);
+        assert!(app.status().0.starts_with("Mirroring is on"));
+        tx.send(Finished { code: Some(0), log: "INFO: Recording complete to mp4 file: a.mp4".into() }).unwrap();
+        app.poll(&ctx, &[]);
+        assert!(app.running.is_empty() && app.problem.is_none() && app.saved.take().is_some());
+
+        // Without a picture there is no such message.
+        let (tx, _) = mirror(&mut app);
+        app.running[0].since = Instant::now().checked_sub(STARTING * 2).unwrap();
+        app.poll(&ctx, &[]);
+        assert!(!app.starting());
+        tx.send(Finished { code: Some(1), log: "ERROR: Recording failed to a.mp4".into() }).unwrap();
+        app.poll(&ctx, &[]);
+        assert!(app.saved.is_none() && app.problem.is_some());
         fs::remove_dir_all(dir).unwrap();
     }
 

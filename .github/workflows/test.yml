@@ -1,0 +1,21 @@
+name: Tests
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download scrcpy, which the tests run
+        shell: bash
+        run: |
+          curl -fsSL -o scrcpy.zip https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-win64-v5.2.zip
+          echo "f5f70ed1f7fa09577f1b6d79743623bfd52f325c5e4d3c37eec6771d8234e0fa  scrcpy.zip" | sha256sum --check
+          unzip -q -j scrcpy.zip -d target
+      - run: rustup update stable --no-self-update
+      - run: cargo test --locked

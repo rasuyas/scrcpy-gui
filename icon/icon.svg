@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><title>scrcpy-gui</title>
+<rect x="8" y="8" width="240" height="240" rx="54" fill="#0067b8"/>
+<rect x="64" y="36" width="104" height="184" rx="22" fill="#fff"/>
+<rect x="98" y="50" width="36" height="8" rx="4" fill="#0067b8"/>
+<path d="M118 104V212L158 224L180 214L194 180Z" fill="#0067b8" stroke="#0067b8" stroke-width="28" stroke-linejoin="round"/>
+<path d="M118 104V212L142 188L158 224L180 214L164 180H194Z" fill="#ffc83d"/>
+</svg>
