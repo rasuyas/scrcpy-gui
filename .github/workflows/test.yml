@@ -16,6 +16,7 @@ jobs:
         run: |
           curl -fsSL -o scrcpy.zip https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-win64-v5.2.zip
           echo "f5f70ed1f7fa09577f1b6d79743623bfd52f325c5e4d3c37eec6771d8234e0fa  scrcpy.zip" | sha256sum --check
-          unzip -q -j scrcpy.zip -d target
+          mkdir target
+          "$SYSTEMROOT/System32/tar.exe" -xf scrcpy.zip -C target --strip-components 1
       - run: rustup update stable --no-self-update
       - run: cargo test --locked
