@@ -16,7 +16,7 @@ A simple Windows app to show and control your Android phone on your computer, us
 
 ## Build
 
-With [Rust](https://rustup.rs): `cargo build --release`
+With [Rust](https://rustup.rs): `cargo build --release`. The tests (`cargo test`) need scrcpy.exe in a parent folder.
 
 ## License
 

@@ -6,7 +6,7 @@ use eframe::egui::{self, Align, Color32, ComboBox, FontFamily, FontId, Layout, R
 use options::{Kind, Opt, QUALITY, START, Section, TABS, Values};
 use std::{
     fs, io,
-    os::windows::process::CommandExt,
+    os::windows::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -19,6 +19,7 @@ use std::{
 
 const CREATE_NEW_CONSOLE: u32 = 0x10;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const APP_ID: &str = "scrcpy-gui";
 const STORAGE_KEY: &str = "options";
 const NICKNAMES_KEY: &str = "nicknames";
 const DETECT_EVERY: Duration = Duration::from_secs(3);
@@ -27,11 +28,31 @@ const BLUE: Color32 = Color32::from_rgb(0x00, 0x67, 0xb8);
 const CONTROL_WIDTH: f32 = 250.0;
 
 fn main() -> eframe::Result {
+    // Each window saves all settings, so a second one would undo the changes of the first.
+    let lock = eframe::storage_dir(APP_ID).map(|dir| lock(&dir));
+    if let Some(Err(fs::TryLockError::WouldBlock)) = lock {
+        rfd::MessageDialog::new().set_title(APP_ID).set_description("scrcpy-gui is already open. Look for its window on the taskbar.").show();
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([960.0, 760.0]).with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
-    eframe::run_native("scrcpy-gui", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native(APP_ID, options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// Fails with `WouldBlock` while another window has the lock. Windows releases it when the program ends.
+fn lock(dir: &Path) -> Result<fs::File, fs::TryLockError> {
+    fs::create_dir_all(dir).map_err(fs::TryLockError::Error)?;
+    let file = fs::File::options().create(true).write(true).truncate(false).open(dir.join("lock")).map_err(fs::TryLockError::Error)?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+/// Whether a program has the file open, such as scrcpy while it records.
+fn in_use(file: &Path) -> bool {
+    const SHARING_VIOLATION: i32 = 32;
+    fs::File::options().read(true).share_mode(0).open(file).is_err_and(|e| e.raw_os_error() == Some(SHARING_VIOLATION))
 }
 
 /// scrcpy.exe from the folder of this program or the closest parent folder, else from PATH.
@@ -61,12 +82,17 @@ fn check(scrcpy: &Path, args: &[String]) -> Result<Vec<String>, Vec<String>> {
         .output()
         .map_err(|e| vec![format!("Cannot run {}: {e}. Put this program in the scrcpy folder.", scrcpy.display())])?;
     let text = [output.stdout, output.stderr].concat();
-    let lines = String::from_utf8_lossy(&text)
-        .lines()
-        .filter_map(|l| ["ERROR: ", "WARN: "].iter().find_map(|p| l.strip_prefix(p)))
-        .map(str::to_owned)
-        .collect();
-    if output.status.success() { Ok(lines) } else { Err(lines) }
+    let text = String::from_utf8_lossy(&text);
+    let lines: Vec<_> = text.lines().filter_map(|l| ["ERROR: ", "WARN: "].iter().find_map(|p| l.strip_prefix(p))).map(str::to_owned).collect();
+    if output.status.success() {
+        Ok(lines)
+    } else if !lines.is_empty() {
+        Err(lines)
+    } else {
+        // An option that this version of scrcpy does not know is reported without "ERROR: ", after a line with the version.
+        let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with("scrcpy ")).map(str::to_owned).collect();
+        Err(if lines.is_empty() { vec![format!("{} stopped: {}", scrcpy.display(), output.status)] } else { lines })
+    }
 }
 
 /// These need a console: to stop scrcpy with Ctrl+C, or because the user asked to see its messages.
@@ -88,20 +114,20 @@ fn run(scrcpy: &Path, args: &[String]) -> Finished {
         let log = fs::File::create(&path)?;
         command(scrcpy, CREATE_NO_WINDOW).args(args).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log).status()
     };
-    match status() {
-        Ok(status) => {
-            let log = String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned();
-            let _ = fs::remove_file(&path);
-            Finished { code: status.code(), log }
-        }
+    let status = status();
+    let log = String::from_utf8_lossy(&fs::read(&path).unwrap_or_default()).into_owned();
+    let _ = fs::remove_file(&path);
+    match status {
+        Ok(status) => Finished { code: status.code(), log },
         Err(e) => Finished { code: None, log: format!("Cannot start {}: {e}", scrcpy.display()) },
     }
 }
 
 /// What went wrong, in plain language.
 fn explain(finished: &Finished) -> &'static str {
+    // The log also lists phones that were not chosen, with their state.
     let log = &finished.log;
-    if log.contains("unauthorized") {
+    if log.contains("Device is unauthorized") {
         "Your phone is asking for permission. Unlock it, tap Allow, then try again."
     } else if log.contains("Could not find") && log.contains("device") {
         "No phone was found. Follow the steps on the Start page, then try again."
@@ -116,9 +142,12 @@ fn explain(finished: &Finished) -> &'static str {
     }
 }
 
-/// `(name, package)` for each line of `scrcpy --list-apps`: " - Name    package", or "*" for system apps.
+/// `(name, package)` for each app of `scrcpy --list-apps`: " - Name    package", or "*" for system apps.
+/// After a name of 30 characters or more, the package is on the next line, after 34 spaces.
 fn parse_apps(output: &str) -> Vec<(String, String)> {
     let mut apps: Vec<_> = output
+        .replace("\r\n", "\n")
+        .replace(&format!("\n{:34}", ""), " ")
         .lines()
         .filter_map(|line| {
             let line = line.strip_prefix(" - ").or_else(|| line.strip_prefix(" * "))?;
@@ -161,17 +190,22 @@ fn phone_id(serial: &str) -> &str {
     wireless.map_or(serial, |(id, _)| id)
 }
 
-/// One device for each line of `adb devices -l`.
+/// The states of a device, from scrcpy's adb_parser.c.
+const STATES: &[&str] = &[
+    "device", "unauthorized", "offline", "bootloader", "host", "recovery", "rescue", "sideload", "authorizing", "connecting", "detached",
+];
+
+/// One device for each line of `adb devices -l`. A serial can contain spaces, so look for the last word that is a state.
 fn parse_devices(output: &str) -> Vec<Device> {
     output
         .lines()
         .skip_while(|l| !l.starts_with("List of devices"))
         .skip(1)
         .filter_map(|line| {
-            let mut words = line.split_whitespace();
-            let (serial, state) = (words.next()?, words.next()?);
-            let name = words.find_map(|w| w.strip_prefix("model:")).unwrap_or("Phone").replace('_', " ");
-            Some(Device { serial: serial.into(), name, state: state.into() })
+            let line = line.replace('\t', " ") + " ";
+            let (at, state) = STATES.iter().filter_map(|state| Some((line.rfind(&format!(" {state} "))?, *state))).max()?;
+            let name = line[at..].split_whitespace().find_map(|w| w.strip_prefix("model:")).unwrap_or("Phone").replace('_', " ");
+            Some(Device { serial: line[..at].trim().into(), name, state: state.into() })
         })
         .collect()
 }
@@ -242,6 +276,24 @@ fn card<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
         .inner
 }
 
+/// Asks a question. None while it is open, then whether the user agreed.
+fn confirm(ctx: &egui::Context, question: &str, text: &str, yes: &str) -> Option<bool> {
+    let modal = egui::Modal::new(egui::Id::unique(question)).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20)).show(ctx, |ui| {
+        ui.set_width(340.0);
+        ui.label(title(question, 18.0, ui));
+        ui.label(text);
+        ui.horizontal(|ui| {
+            let agreed = ui.button(yes).clicked();
+            if agreed || ui.button("Cancel").clicked() {
+                ui.close();
+            }
+            agreed
+        })
+        .inner
+    });
+    modal.should_close().then_some(modal.inner)
+}
+
 /// On/off switch, as in the Windows settings.
 fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
     let (rect, mut response) = ui.allocate_exact_size(vec2(44.0, 24.0), egui::Sense::click());
@@ -263,16 +315,20 @@ fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
 
 /// scrcpy's objections to the arguments, and the options to change, with the page they are on.
 struct Objection {
+    summary: &'static str,
     message: String,
     places: Vec<(usize, &'static Opt)>,
 }
 
 fn object(scrcpy: &Path, args: &[String], errors: Vec<String>) -> Objection {
+    if check(scrcpy, &[]).is_err() {
+        return Objection { summary: "scrcpy could not start.", message: errors.join("\n"), places: vec![] };
+    }
     // Not all messages name the option, but one with an invalid value gives the same message on its own.
     let invalid = args.iter().filter(|arg| check(scrcpy, std::slice::from_ref(arg)).as_ref() == Err(&errors));
     let message = errors.join("\n");
     let places = mentioned(&invalid.fold(message.clone(), |text, arg| text + " " + arg.split('=').next().unwrap()));
-    Objection { message, places }
+    Objection { summary: "Some settings do not work together or are not filled in correctly.", message, places }
 }
 
 /// The options that a text mentions, with the page they are on.
@@ -301,12 +357,14 @@ struct App {
     detecting: Option<Receiver<Devices>>,
     detected_at: Option<Instant>,
     devices: Devices,
-    running: Vec<Receiver<Finished>>,
+    /// With the file that it records to.
+    running: Vec<(Receiver<Finished>, Option<PathBuf>)>,
     problem: Option<(String, String)>,
     listing: Option<Listing>,
     open_advanced: bool,
     show_command: bool,
     confirm_reset: bool,
+    confirm_replace: bool,
 }
 
 impl App {
@@ -350,11 +408,28 @@ impl App {
             open_advanced: false,
             show_command: false,
             confirm_reset: false,
+            confirm_replace: false,
         }
     }
 
     fn set(&mut self, flag: &str, value: &str) {
         self.values.insert(flag.into(), value.into());
+    }
+
+    fn record_file(&self, args: &[String]) -> Option<PathBuf> {
+        args.iter().find_map(|a| a.strip_prefix("--record=")).map(|file| self.scrcpy.with_file_name(file))
+    }
+
+    /// Launches, unless that would destroy a recording.
+    fn start(&mut self, ctx: &egui::Context, args: &[String]) {
+        match self.record_file(args) {
+            Some(file) if in_use(&file) || self.running.iter().any(|(_, f)| f.as_ref() == Some(&file)) => {
+                let message = "The recording file is in use. Stop that recording, or choose another file name on the Recording page.";
+                self.problem = Some((message.into(), file.display().to_string()));
+            }
+            Some(file) if file.exists() => self.confirm_replace = true,
+            _ => self.launch(ctx, args),
+        }
     }
 
     fn launch(&mut self, ctx: &egui::Context, args: &[String]) {
@@ -365,8 +440,9 @@ impl App {
             }
             return;
         }
+        let file = self.record_file(args);
         let (scrcpy, args) = (self.scrcpy.clone(), args.to_vec());
-        self.running.push(in_background(ctx, move || run(&scrcpy, &args)));
+        self.running.push((in_background(ctx, move || run(&scrcpy, &args)), file));
     }
 
     fn poll(&mut self, ctx: &egui::Context, args: &[String]) {
@@ -386,7 +462,7 @@ impl App {
             _ => {}
         }
         // Keep looking, so that plugging in a phone shows up by itself, but not while this window is in the background.
-        if ctx.input(|i| i.focused) && self.detecting.is_none() {
+        if ctx.input(|i| i.focused) && self.detecting.is_none() && (self.keeps_looking() || self.detected_at.is_none()) {
             if self.detected_at.is_none_or(|t| t.elapsed() >= DETECT_EVERY) {
                 let scrcpy = self.scrcpy.clone();
                 self.detecting = Some(in_background(ctx, move || devices(&scrcpy)));
@@ -396,7 +472,7 @@ impl App {
         }
 
         let problem = &mut self.problem;
-        self.running.retain(|rx| match rx.try_recv() {
+        self.running.retain(|(rx, _)| match rx.try_recv() {
             Ok(finished) => {
                 if finished.code != Some(0) {
                     *problem = Some((explain(&finished).into(), finished.log));
@@ -416,6 +492,11 @@ impl App {
                 self.listing = None;
             }
         }
+    }
+
+    /// Looking for phones starts adb, which these options stop on purpose.
+    fn keeps_looking(&self) -> bool {
+        !["otg", "kill-adb-on-close"].iter().any(|flag| self.values.contains_key(*flag))
     }
 
     /// What the user should know before starting, and whether it is worth a warning color.
@@ -474,7 +555,7 @@ impl App {
         }
         match &self.check {
             Err(objection) => {
-                ui.colored_label(error, "⚠ Some settings do not work together or are not filled in correctly.");
+                ui.colored_label(error, format!("⚠ {}", objection.summary));
                 ui.label(&objection.message);
                 ui.horizontal_wrapped(|ui| {
                     for &(tab, opt) in &objection.places {
@@ -491,12 +572,9 @@ impl App {
                 }
             }
         }
-        let record = self.values.get("record").map_or("", |v| v.trim());
-        if args.iter().any(|a| a.starts_with("--record=")) && self.scrcpy.with_file_name(record).is_file() {
-            ui.colored_label(warn, format!("⚠ {record} already exists and will be replaced."));
-        }
         if self.show_command {
-            let mut line = options::command_line(args);
+            // In PowerShell, a program in the current folder needs its path.
+            let mut line = options::command_line(if self.scrcpy.is_absolute() { r".\scrcpy.exe" } else { "scrcpy" }, args);
             ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                 if ui.button("Copy command").clicked() {
                     ui.ctx().copy_text(line.clone());
@@ -512,8 +590,8 @@ impl App {
             let button = egui::Button::new(RichText::new("Start mirroring").font(FontId::new(16.0, bold())).color(Color32::WHITE))
                 .fill(GREEN)
                 .min_size(vec2(180.0, 44.0));
-            if ui.add_enabled(self.check.is_ok(), button).on_disabled_hover_text("Fix the settings above first").clicked() {
-                self.launch(ui.ctx(), args);
+            if ui.add_enabled(self.check.is_ok(), button).on_disabled_hover_text("Fix the problem above first").clicked() {
+                self.start(ui.ctx(), args);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Reset to default").clicked() {
@@ -525,25 +603,27 @@ impl App {
         ui.add_space(8.0);
     }
 
-    fn reset_dialog(&mut self, ctx: &egui::Context) {
-        if !self.confirm_reset {
-            return;
-        }
-        let modal = egui::Modal::new(egui::Id::unique("reset")).frame(egui::Frame::popup(&ctx.global_style()).inner_margin(20)).show(ctx, |ui| {
-            ui.set_width(340.0);
-            ui.label(title("Reset to default?", 18.0, ui));
-            ui.label("Every setting on every page goes back to how it was when you first opened this app. Phone nicknames are kept.");
-            ui.horizontal(|ui| {
-                if ui.button("Reset").clicked() {
+    fn dialogs(&mut self, ctx: &egui::Context, args: &[String]) {
+        if self.confirm_reset {
+            let text = "Every setting on every page goes back to how it was when you first opened this app. Phone nicknames are kept.";
+            if let Some(yes) = confirm(ctx, "Reset to default?", text, "Reset") {
+                self.confirm_reset = false;
+                if yes {
                     self.values = options::defaults();
-                    ui.close();
                 }
-                if ui.button("Cancel").clicked() {
-                    ui.close();
+            }
+        }
+        if self.confirm_replace {
+            let file = self.record_file(args).unwrap_or_default();
+            let text = format!("{} already exists. Starting now deletes that video and records a new one.", file.display());
+            if let Some(yes) = confirm(ctx, "Replace this recording?", &text, "Replace") {
+                self.confirm_replace = false;
+                if yes {
+                    self.launch(ctx, args);
                 }
-            });
-        });
-        self.confirm_reset = !modal.should_close();
+            }
+        }
+        self.listing_dialog(ctx);
     }
 
     /// The answer of a "Look up on the phone" button. Clicking an app chooses it.
@@ -611,7 +691,7 @@ impl App {
                     ] {
                         ui.label(step);
                     }
-                    ui.label("Your phone appears here by itself when it is connected.");
+                    ui.label(if self.keeps_looking() { "Your phone appears here by itself when it is connected." } else { "Then press Detect." });
                 }
                 Ok(_) => {}
             }
@@ -858,8 +938,7 @@ impl eframe::App for App {
                 egui::Frame::new().inner_margin(egui::Margin { left: 12, right: 16, top: 8, bottom: 16 }).show(ui, |ui| self.page(ui));
             });
         });
-        self.reset_dialog(&ctx);
-        self.listing_dialog(&ctx);
+        self.dialogs(&ctx, &args);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -882,9 +961,22 @@ mod tests {
         TABS.iter().flat_map(|t| t.sections).flat_map(|s| s.opts)
     }
 
+    fn scrcpy() -> PathBuf {
+        let scrcpy = find_scrcpy();
+        check(&scrcpy, &[]).expect("this test needs scrcpy.exe in a parent folder");
+        scrcpy
+    }
+
+    /// An empty folder.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("scrcpy-gui-test-{}-{name}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     fn line(pairs: &[(&str, &str)]) -> String {
         let values = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        options::command_line(&options::args(TABS, &values))
+        options::command_line("scrcpy", &options::args(TABS, &values))
     }
 
     #[test]
@@ -893,12 +985,12 @@ mod tests {
         let mut got: Vec<_> = args.iter().map(String::as_str).collect();
         got.sort();
         assert_eq!(got, ["--max-fps=60", "--max-size=1920", "--stay-awake", "--video-bit-rate=16M", "--video-codec=h264"]);
-        assert_eq!(check(&find_scrcpy(), &args), Ok(vec![]));
+        assert_eq!(check(&scrcpy(), &args), Ok(vec![]));
     }
 
     #[test]
     fn every_scrcpy_option_is_in_the_gui() {
-        let help = command(&find_scrcpy(), CREATE_NO_WINDOW).arg("--help").output().unwrap().stdout;
+        let help = command(&scrcpy(), CREATE_NO_WINDOW).arg("--help").output().unwrap().stdout;
         let help = String::from_utf8_lossy(&help).into_owned();
         let known: BTreeSet<_> = help
             .lines()
@@ -917,7 +1009,7 @@ mod tests {
 
     #[test]
     fn scrcpy_understands_every_listed_value() {
-        let scrcpy = &find_scrcpy();
+        let scrcpy = &scrcpy();
         std::thread::scope(|scope| {
             for chunk in all_opts().collect::<Vec<_>>().chunks(12) {
                 let chunk = chunk.to_vec();
@@ -992,7 +1084,7 @@ mod tests {
 
     #[test]
     fn check_reports_conflicts() {
-        let errors = check(&find_scrcpy(), &["--otg".into(), "--stay-awake".into()]).unwrap_err();
+        let errors = check(&scrcpy(), &["--otg".into(), "--stay-awake".into()]).unwrap_err();
         assert_eq!(errors, ["OTG mode: could not stay awake"]);
         assert!(check(Path::new("missing.exe"), &[]).is_err());
     }
@@ -1008,6 +1100,9 @@ mod tests {
         assert_eq!(line(&[("video-buffer", "0")]), "scrcpy --video-buffer=0");
         assert_eq!(line(&[("video-buffer", "50"), ("hwdec", "d3d11va")]), "scrcpy --video-buffer=50 --hwdec=d3d11va");
         assert_eq!(line(&[("window-title", "My phone & me")]), "scrcpy \"--window-title=My phone & me\"");
+        // PowerShell replaces $5 and `t in a quoted text, and a backslash before the last quote would escape it.
+        assert_eq!(line(&[("window-title", "Cost $5 \"x\" `t “y”")]), r#"scrcpy "--window-title=Cost `$5 \`"x\`" ``t `“y`”""#);
+        assert_eq!(line(&[("push-target", r"C:\my dir\")]), r#"scrcpy "--push-target=C:\my dir\\""#);
     }
 
     #[test]
@@ -1028,11 +1123,11 @@ mod tests {
             let mut values = options::defaults();
             values.extend(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())));
             let args = options::args(TABS, &values);
-            assert!(check(&find_scrcpy(), &args).is_ok(), "{args:?}: {:?}", check(&find_scrcpy(), &args));
+            assert!(check(&scrcpy(), &args).is_ok(), "{args:?}: {:?}", check(&scrcpy(), &args));
         }
         for (name, _, settings) in QUALITY {
             let args: Vec<_> = settings.iter().map(|(k, v)| format!("--{k}={v}")).collect();
-            assert!(check(&find_scrcpy(), &args).is_ok(), "{name}");
+            assert!(check(&scrcpy(), &args).is_ok(), "{name}");
         }
         assert!(QUALITY.iter().any(|q| q.2.iter().all(|(k, v)| options::defaults().get(*k).is_some_and(|d| d == v))), "defaults match no quality");
     }
@@ -1059,7 +1154,7 @@ mod tests {
     fn errors_lead_to_their_settings() {
         let args = ["--render-fit=stretched", "--camera-id=0", "--video-source=camera", "--camera-facing=front"].map(String::from);
         let places = |args: &[String]| -> Vec<_> {
-            let objection = object(&find_scrcpy(), args, check(&find_scrcpy(), args).unwrap_err());
+            let objection = object(&scrcpy(), args, check(&scrcpy(), args).unwrap_err());
             objection.places.iter().map(|(tab, opt)| (TABS[*tab].title, opt.flag)).collect()
         };
         assert_eq!(places(&args), [("Camera", "camera-facing"), ("Camera", "camera-id")]);
@@ -1093,17 +1188,92 @@ mod tests {
     }
 
     #[test]
+    fn a_problem_with_scrcpy_blames_no_settings() {
+        let args = options::args(TABS, &options::defaults());
+        let missing = Path::new("missing.exe");
+        let objection = object(missing, &args, check(missing, &args).unwrap_err());
+        assert!(objection.summary.contains("could not start") && objection.message.contains("missing.exe") && objection.places.is_empty());
+        // As when this program knows a newer version of scrcpy.
+        let errors = check(&scrcpy(), &["--not-an-option".into()]).unwrap_err();
+        assert!(errors.len() == 1 && errors[0].contains("unknown option -- not-an-option"), "{errors:?}");
+    }
+
+    #[test]
+    fn only_the_chosen_phone_is_blamed() {
+        let explain = |log: &str| explain(&Finished { code: Some(1), log: log.into() });
+        let other = "INFO: ADB device found:\nINFO:     --> (usb)  A  device  X\nINFO:         (usb)  B  unauthorized\nERROR: Decoder error";
+        assert!(!explain(other).contains("Allow"));
+        assert!(explain("ERROR: Device is unauthorized:\nERROR:     --> (usb)  B  unauthorized").contains("Allow"));
+    }
+
+    #[test]
+    fn recordings_are_not_replaced_without_asking() {
+        let dir = folder("record");
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.scrcpy = dir.join("missing-scrcpy.exe");
+        // A name without a folder is next to scrcpy.
+        for name in ["a.mp4".to_owned(), dir.join("b.mp4").display().to_string()] {
+            let args = [format!("--record={name}")];
+            let file = dir.join(&name);
+            app.start(&ctx, &args);
+            assert_eq!((app.running.len(), app.confirm_replace), (1, false), "new file");
+            app.start(&ctx, &args);
+            assert!(app.running.len() == 1 && app.problem.take().is_some(), "started twice before the file exists");
+            app.running.clear();
+
+            let recording = fs::File::create(&file).unwrap();
+            app.start(&ctx, &args);
+            assert!(app.running.is_empty() && !app.confirm_replace && app.problem.take().is_some(), "file in use");
+            drop(recording);
+            app.start(&ctx, &args);
+            assert!(app.running.is_empty() && std::mem::take(&mut app.confirm_replace), "file exists");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_one_window() {
+        let dir = folder("lock");
+        let first = lock(&dir).unwrap();
+        assert!(matches!(lock(&dir), Err(fs::TryLockError::WouldBlock)));
+        drop(first);
+        drop(lock(&dir).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn adb_stays_off_when_an_option_stops_it() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.scrcpy = "missing/scrcpy.exe".into();
+        ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |_| {}).textures_delta.clear();
+        let long_ago = Instant::now().checked_sub(DETECT_EVERY * 2);
+        for (flag, looks) in [("stay-awake", true), ("otg", false), ("kill-adb-on-close", false)] {
+            app.values = [(flag.to_owned(), String::new())].into();
+            (app.detecting, app.detected_at) = (None, long_ago);
+            app.poll(&ctx, &[]);
+            assert_eq!(app.detecting.is_some(), looks, "{flag}");
+            // The Detect button.
+            (app.detecting, app.detected_at) = (None, None);
+            app.poll(&ctx, &[]);
+            assert!(app.detecting.is_some(), "{flag}");
+        }
+    }
+
+    #[test]
     fn app_list() {
-        let output = "[server] INFO: List of apps:\n * Settings                       com.android.settings\n - My Player                      org.videolan.vlc\n";
-        let expected = [("My Player", "org.videolan.vlc"), ("Settings", "com.android.settings")];
+        let output = "[server] INFO: List of apps:\n * Settings                       com.android.settings\n - My Player                      org.videolan.vlc\n - An Application With A Very Long Name\n                                  com.example.longname\n";
+        let expected = [("An Application With A Very Long Name", "com.example.longname"), ("My Player", "org.videolan.vlc"), ("Settings", "com.android.settings")];
         assert_eq!(parse_apps(output), expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
     }
 
     #[test]
     fn device_list() {
         let output = "* daemon started successfully\nList of devices attached\n\
-            0123abc                device product:x model:Pixel_9 device:y\n10.0.0.2:5555 unauthorized\n\n";
-        let expected = [("0123abc", "Pixel 9", "device"), ("10.0.0.2:5555", "Phone", "unauthorized")];
+            0123abc                device product:x model:Pixel_9 device:y\n10.0.0.2:5555\tunauthorized\n\
+            adb-0123456789AB-CDdefg (2)._adb-tls-connect._tcp device product:blazer model:Pixel_10_Pro device:blazer transport_id:3\n\n";
+        let expected = [("0123abc", "Pixel 9", "device"), ("10.0.0.2:5555", "Phone", "unauthorized"), ("adb-0123456789AB-CDdefg (2)._adb-tls-connect._tcp", "Pixel 10 Pro", "device")];
         assert_eq!(parse_devices(output), expected.map(|(serial, name, state)| Device { serial: serial.into(), name: name.into(), state: state.into() }));
     }
 }

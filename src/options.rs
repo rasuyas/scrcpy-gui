@@ -14,7 +14,7 @@ pub enum Kind {
     OptText { hint: &'static str, presets: &'static [&'static str] },
     /// Drop-down of `(value, label)`; the first entry shown is `default`, which leaves the flag out.
     Choice { default: &'static str, values: &'static [(&'static str, &'static str)] },
-    /// Button that prints a device listing in a console.
+    /// Button that shows a list from the phone.
     List,
 }
 
@@ -657,15 +657,25 @@ pub fn args(tabs: &[&Tab], values: &Values) -> Vec<String> {
     args
 }
 
-/// The command as shown and copied, quoted so that it can be pasted into cmd or PowerShell.
-pub fn command_line(args: &[String]) -> String {
-    let mut line = "scrcpy".to_owned();
+/// The command as shown and copied, quoted for Windows PowerShell. Without `$`, backticks and quotes in a text it also works in cmd.
+pub fn command_line(program: &str, args: &[String]) -> String {
+    let mut line = program.to_owned();
     for arg in args {
         line.push(' ');
         if arg.chars().all(|c| c.is_alphanumeric() || "-_=./:\\+,#?@".contains(c)) {
             line.push_str(arg);
         } else {
-            line.push_str(&format!("\"{}\"", arg.replace('"', "\\\"")));
+            line.push('"');
+            for c in arg.chars() {
+                match c {
+                    // For PowerShell, and then for scrcpy.
+                    '"' => line.push_str("\\`\""),
+                    '`' | '$' | '“' | '”' | '„' => line.extend(['`', c]),
+                    _ => line.push(c),
+                }
+            }
+            // Before the closing quote, a single backslash would escape it.
+            line.push_str(if arg.ends_with('\\') { "\\\"" } else { "\"" });
         }
     }
     line
